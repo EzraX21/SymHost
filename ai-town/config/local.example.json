@@ -1,0 +1,9 @@
+{
+  "_comment": "复制为 local.json（或 ~/.config/aitown-console/local.json，或用 AITOWN_LOCAL_CONFIG 指定路径）即可定制本机节点在总控台与画廊中显示的信息；所有字段可选，未填字段继续自动探测；改完实时生效，无需重启。",
+  "name": "我的服务器",
+  "code": "SV",
+  "shortRole": "本机工作站 · i5-4260U · 4 GB",
+  "role": "本机工作站 · 本地会话、守护服务与存储监控",
+  "spec": "i5-4260U · 4 GB",
+  "image": "mac-studio.webp"
+}

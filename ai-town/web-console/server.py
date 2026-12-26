@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -80,6 +81,15 @@ CONFIG_CANDIDATES = [
     HERE / "hosts.json",
 ]
 
+# 本机节点展示信息的可定制覆盖文件（不写死任何名字/文案；改完实时生效，无需重启）
+# 支持字段：name / code / shortRole / role / spec / image
+LOCAL_OVERRIDE_CANDIDATES = [
+    Path(os.environ["AITOWN_LOCAL_CONFIG"]) if os.environ.get("AITOWN_LOCAL_CONFIG") else None,
+    HERE.parent / "config" / "local.json",
+    Path.home() / ".config" / "aitown-console" / "local.json",
+]
+LOCAL_OVERRIDE_KEYS = ("name", "code", "shortRole", "role", "spec", "image")
+
 REMOTE_PY = 'for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do [ -x "$p" ] && exec "$p" -; done'
 SKILL_CALL_RE = re.compile(r'(?:Path"?:\s*"[^"]*?/skills/|python3?\s+[^\n"]*?/skills/)([a-zA-Z0-9_-]+)/')
 
@@ -117,6 +127,24 @@ def detect_default_projects_dir() -> str:
     return str(first_existing or (home / "Projects"))
 
 
+def compact_cpu_model(raw: str) -> str:
+    """把冗长的 CPU 型号压成适合卡片展示的短名，如 'Intel(R) Core(TM) i5-4260U CPU @ 1.40GHz' → 'i5-4260U'。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"\s*\((?:R|TM|R,\s*TM)\)", "", s, flags=re.I)
+    s = re.sub(r"\s*@\s*[\d.]+\s*GHz.*$", "", s, flags=re.I)
+    s = re.sub(r"\s+(?:\d+-Core\s+)?(?:CPU|Processor)\s*$", "", s, flags=re.I)
+    s = re.sub(r"\s+CPU\s+", " ", s, flags=re.I)
+    s = re.sub(r"\s+Processor\b.*$", "", s, flags=re.I)
+    s = re.sub(r"^(?:Genuine\s+)?Intel\s+Core\s+", "", s, flags=re.I)
+    s = re.sub(r"^Intel\s+", "", s, flags=re.I)
+    s = re.sub(r"^AMD\s+Ryzen\s+", "Ryzen ", s, flags=re.I)
+    s = re.sub(r"^AMD\s+", "", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip(" -")
+    return s or str(raw).strip()
+
+
 def detect_local_hardware() -> tuple[str, str, str]:
     """按 platform.system() 动态识别当前主机硬件规格，返回 (kind, spec_str, default_img)。"""
     sys_name = platform.system()
@@ -149,7 +177,8 @@ def detect_local_hardware() -> tuple[str, str, str]:
                         break
         except (OSError, ValueError):
             pass
-        spec = f"{cpu_model} · {mem_gb} GB" if mem_gb else cpu_model
+        cpu_short = compact_cpu_model(cpu_model) or cpu_model
+        spec = f"{cpu_short} · {mem_gb} GB" if mem_gb else cpu_short
         has_nvidia = False
         if fleet_agent is not None:
             try:
@@ -160,9 +189,40 @@ def detect_local_hardware() -> tuple[str, str, str]:
 
     if sys_name == "Windows":
         cpu_model = platform.processor() or platform.machine() or "Windows PC"
-        return "windows", cpu_model, "rtx5090.webp"
+        return "windows", compact_cpu_model(cpu_model) or cpu_model, "rtx5090.webp"
 
     return "local", f"{sys_name} ({platform.machine()})", "mac-studio.webp"
+
+
+def load_local_override() -> dict:
+    """读取本机节点展示信息覆盖配置（local.json），每次调用都重新读取以支持热更新。"""
+    for p in LOCAL_OVERRIDE_CANDIDATES:
+        if not p:
+            continue
+        try:
+            if not p.is_file():
+                continue
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            ov = {k: str(data[k]).strip() for k in LOCAL_OVERRIDE_KEYS if isinstance(data.get(k), str) and str(data[k]).strip()}
+            if ov:
+                return ov
+    return {}
+
+
+def apply_local_override(hosts: list[dict] | None = None) -> None:
+    """把 local.json 覆盖字段合并进本机节点（name/shortRole/role/spec/image/code）。"""
+    ov = load_local_override()
+    if not ov:
+        return
+    for h in hosts if hosts is not None else HOSTS:
+        if h.get("local"):
+            for k, v in ov.items():
+                if k == "image" and not v.startswith("/") and "/" not in v:
+                    v = f"/v3/assets/{v if '.' in v else v + '.webp'}"
+                h[k] = v
 
 
 def load_topology_config() -> dict:
@@ -179,6 +239,7 @@ def load_topology_config() -> dict:
 
     hostname = socket.gethostname().split(".")[0] or "LocalHost"
     hw_kind, spec, default_img = detect_local_hardware()
+    role_hint = spec if len(spec) <= 20 else spec.split(" · ")[0]
 
     mounts = ["C:\\"] if platform.system() == "Windows" else ["/"]
     if platform.system() == "Darwin":
@@ -201,7 +262,7 @@ def load_topology_config() -> dict:
                 "id": "local",
                 "name": hostname,
                 "code": "LC",
-                "shortRole": f"本机工作站 · {spec}",
+                "shortRole": f"本机工作站 · {role_hint}",
                 "role": f"本机工作站（{spec}）· 本地会话、守护服务与存储监控",
                 "spec": spec,
                 "kind": "mac" if hw_kind in ("mac", "linux", "windows", "local") else hw_kind,
@@ -220,6 +281,7 @@ def load_topology_config() -> dict:
 CFG = load_topology_config()
 PROJECTS_DIR = Path(os.path.expanduser(str(CFG.get("projects_dir") or detect_default_projects_dir())))
 HOSTS: list[dict] = CFG.get("hosts") or []
+apply_local_override(HOSTS)
 HUB_BASE = str(os.environ.get("AITOWN_HUB_URL") or CFG.get("hub_url") or "").rstrip("/")
 HUB_PORT = int(os.environ.get("HUB_PORT", "8805"))
 GATE_CONF_DIR = Path(os.environ.get("GATE_CONF_DIR") or str(Path.home() / ".config" / "aitown-gate"))
@@ -598,6 +660,7 @@ def host_reachable(h: dict) -> bool:
 
 
 def build_nodes_meta() -> list[dict]:
+    apply_local_override(HOSTS)
     nodes = []
     for idx, h in enumerate(HOSTS):
         kind = h.get("kind") or "mac"
@@ -627,20 +690,42 @@ def build_nodes_meta() -> list[dict]:
 
 
 def collect_inventory_for(h: dict) -> list[dict] | None:
-    if h.get("kind") != "mac" or (h.get("local") and platform.system() != "Darwin"):
-        return []
-    prefixes = ",".join(CFG.get("launchd_prefixes") or [])
+    kind = h.get("kind") or "mac"
     if h.get("local"):
+        if platform.system() == "Linux":
+            rc, out = sh([sys.executable, str(HERE / "inventory_linux.py")], 25)
+            try:
+                return json.loads(out) if rc == 0 and out else []
+            except ValueError:
+                return []
+        if platform.system() != "Darwin":
+            return []
+        prefixes = ",".join(CFG.get("launchd_prefixes") or [])
         env = dict(os.environ)
         if prefixes:
             env["AITOWN_LAUNCHD_PREFIXES"] = prefixes
         rc, out = sh([sys.executable, str(HERE / "inventory.py")], 20, env=env)
-    else:
+        try:
+            return json.loads(out) if rc == 0 and out else []
+        except ValueError:
+            return None
+    if kind == "linux":
         if not host_reachable(h):
             return [] if h.get("standby_when_offline") else None
-        script = (HERE / "inventory.py").read_text(encoding="utf-8")
-        cmd = (f"AITOWN_LAUNCHD_PREFIXES='{prefixes}' " if prefixes else "") + REMOTE_PY
-        rc, out = ssh(str(h.get("ssh") or h.get("host")), cmd, 25, script)
+        script = (HERE / "inventory_linux.py").read_text(encoding="utf-8")
+        rc, out = ssh(str(h.get("ssh") or h.get("host")), REMOTE_PY, 25, script)
+        try:
+            return json.loads(out) if rc == 0 and out else []
+        except ValueError:
+            return None
+    if kind != "mac":
+        return []
+    prefixes = ",".join(CFG.get("launchd_prefixes") or [])
+    if not host_reachable(h):
+        return [] if h.get("standby_when_offline") else None
+    script = (HERE / "inventory.py").read_text(encoding="utf-8")
+    cmd = (f"AITOWN_LAUNCHD_PREFIXES='{prefixes}' " if prefixes else "") + REMOTE_PY
+    rc, out = ssh(str(h.get("ssh") or h.get("host")), cmd, 25, script)
     try:
         return json.loads(out) if rc == 0 and out else []
     except ValueError:
@@ -719,6 +804,7 @@ def collect_win_live(h: dict) -> dict | None:
 def local_host_fleet_entry(h: dict, sess_summary: dict | None = None) -> dict:
     if fleet_agent is None:
         return {"id": h["id"], "name": h.get("name", h["id"]), "online": True, "busy": False, "stats": []}
+    apply_local_override(HOSTS)
     snap = fleet_agent.collect_local_snapshot(h["id"], h.get("probe_ports") or [], use_macmon=False)
     mem_used_gb = round((snap.get("mem_used") or 0) / (1024 ** 3), 1)
     mem_tot_gb = max(1, round((snap.get("mem_total") or 1) / (1024 ** 3)))
@@ -780,8 +866,57 @@ SESSION_PATH_INDEX: dict[str, tuple[str, str, str, str]] = {}
 SECRET_REDACT_RE = re.compile(r"\b(?:AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|xox[baprs]-[0-9A-Za-z-]{15,})\b")
 
 
+def _iter_session_lines(path: Path):
+    """逐行读取本机 AI 会话文件（原生 .jsonl 或 dsh 的 .jsonl.zstd）。"""
+    if not str(path).lower().endswith(".zstd"):
+        with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                yield line
+        return
+    zstd_bin = shutil.which("zstd")
+    if not zstd_bin:
+        try:
+            import zstandard  # type: ignore
+        except ImportError:
+            return
+        import io
+
+        with path.open("rb") as raw:
+            dctx = zstandard.ZstdDecompressor()
+            with dctx.stream_reader(raw) as reader:
+                text_stream = io.TextIOWrapper(reader, encoding="utf-8", errors="ignore")
+                for line in text_stream:
+                    yield line
+        return
+    proc = subprocess.Popen(
+        [zstd_bin, "-dc", str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+    )
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            yield line
+    finally:
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
 def scan_local_antigravity_sessions() -> dict:
-    """零外部依赖扫描本机 Antigravity / Claude Code / Codex CLI 会话目录，支持点击实时预览消息流。"""
+    """零外部依赖扫描本机 Antigravity / Claude Code / Codex CLI / DeepSeek Harness (dsh) 会话目录，支持点击实时预览消息流。"""
     home = Path.home()
     agy_roots = [
         home / ".gemini/antigravity/brain",
@@ -820,6 +955,17 @@ def scan_local_antigravity_sessions() -> dict:
             except OSError:
                 continue
 
+    dsh_home = os.environ.get("DSH_HOME", "").strip()
+    dsh_root = (Path(os.path.expanduser(dsh_home)) if dsh_home else (home / ".dsh")) / "sessions"
+    if dsh_root.is_dir():
+        for pat in ("**/session.v*.jsonl.zstd", "**/session.v*.jsonl"):
+            for fp_s in glob.glob(str(dsh_root / pat), recursive=True):
+                try:
+                    p_obj = Path(fp_s)
+                    candidates.append((p_obj.stat().st_mtime, "DeepSeek Harness", p_obj.parent.name, p_obj))
+                except OSError:
+                    continue
+
     candidates.sort(key=lambda x: -x[0])
     sessions_24h = sum(1 for mt, *_ in candidates if mt >= day_ago)
     busy_count = 0
@@ -838,39 +984,71 @@ def scan_local_antigravity_sessions() -> dict:
         title = f"{agent_label} · {sid[:8]}"
         project = ""
         try:
-            with tf.open("r", encoding="utf-8", errors="ignore") as fh:
-                for idx, line in enumerate(fh):
-                    if idx > 120:
+            for idx, line in enumerate(_iter_session_lines(tf)):
+                if idx > 120:
+                    break
+                if not line.startswith("{"):
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                if d.get("type") == "session":
+                    cwd_v = d.get("cwd")
+                    if isinstance(cwd_v, str) and cwd_v.strip() and not project:
+                        project = os.path.basename(cwd_v.replace("\\", "/").rstrip("/"))
+                    continue
+                if d.get("type") == "session/title":
+                    d_obj = d.get("data") if isinstance(d.get("data"), dict) else {}
+                    t_v = d_obj.get("title")
+                    if isinstance(t_v, str) and t_v.strip():
+                        title = t_v.strip()[:42] + ("…" if len(t_v.strip()) > 42 else "")
                         break
-                    if not line.startswith("{"):
-                        continue
-                    try:
-                        d = json.loads(line)
-                    except Exception:
-                        continue
-                    if not isinstance(d, dict):
-                        continue
-                    if not project:
-                        cwd_v = d.get("cwd") or (d.get("payload") if isinstance(d.get("payload"), dict) else {}).get("cwd")
-                        if isinstance(cwd_v, str) and cwd_v.strip():
-                            project = os.path.basename(cwd_v.replace("\\", "/").rstrip("/"))
-                    raw_c = ""
-                    if d.get("type") in ("USER_INPUT", "user"):
-                        msg_obj = d.get("message") if isinstance(d.get("message"), dict) else {}
-                        msg_cnt = msg_obj.get("content")
-                        if isinstance(msg_cnt, list):
-                            msg_cnt = " ".join(x.get("text", "") for x in msg_cnt if isinstance(x, dict))
-                        raw_c = str(d.get("content") or d.get("user_response") or msg_cnt or "").strip()
-                    if raw_c:
-                        m_tag = re.search(r"@\[([^\]\r\n]+)\]", raw_c)
-                        if m_tag:
-                            project = os.path.basename(m_tag.group(1).replace("\\", "/").rstrip("/"))
-                            raw_c = WORKSPACE_STRIP_RE.sub("", raw_c).strip()
-                        raw_c = re.sub(r"<[^>]+>", " ", raw_c)
+                    continue
+                if d.get("type") in ("user/message", "assistant/message"):
+                    d_obj = d.get("data") if isinstance(d.get("data"), dict) else {}
+                    if d.get("type") == "user/message":
+                        src_obj = d_obj.get("source") if isinstance(d_obj.get("source"), dict) else {}
+                        if str(src_obj.get("kind") or "") != "user":
+                            continue
+                        blocks = d_obj.get("content")
+                    else:
+                        msg_obj = d_obj.get("message") if isinstance(d_obj.get("message"), dict) else {}
+                        blocks = msg_obj.get("content")
+                    if isinstance(blocks, list):
+                        raw_c = " ".join(
+                            str(b.get("text") or "")
+                            for b in blocks
+                            if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+                        ).strip()
                         raw_c = re.sub(r"\s+", " ", raw_c).strip()
                         if raw_c:
                             title = raw_c[:42] + ("…" if len(raw_c) > 42 else "")
                             break
+                    continue
+                if not project:
+                    cwd_v = d.get("cwd") or (d.get("payload") if isinstance(d.get("payload"), dict) else {}).get("cwd")
+                    if isinstance(cwd_v, str) and cwd_v.strip():
+                        project = os.path.basename(cwd_v.replace("\\", "/").rstrip("/"))
+                raw_c = ""
+                if d.get("type") in ("USER_INPUT", "user"):
+                    msg_obj = d.get("message") if isinstance(d.get("message"), dict) else {}
+                    msg_cnt = msg_obj.get("content")
+                    if isinstance(msg_cnt, list):
+                        msg_cnt = " ".join(x.get("text", "") for x in msg_cnt if isinstance(x, dict))
+                    raw_c = str(d.get("content") or d.get("user_response") or msg_cnt or "").strip()
+                if raw_c:
+                    m_tag = re.search(r"@\[([^\]\r\n]+)\]", raw_c)
+                    if m_tag:
+                        project = os.path.basename(m_tag.group(1).replace("\\", "/").rstrip("/"))
+                        raw_c = WORKSPACE_STRIP_RE.sub("", raw_c).strip()
+                    raw_c = re.sub(r"<[^>]+>", " ", raw_c)
+                    raw_c = re.sub(r"\s+", " ", raw_c).strip()
+                    if raw_c:
+                        title = raw_c[:42] + ("…" if len(raw_c) > 42 else "")
+                        break
         except OSError:
             pass
 
@@ -922,41 +1100,75 @@ def read_session_preview(sid: str, limit: int = 16, use_demo: bool = False) -> d
     fp_str, title, agent, proj = entry
     msgs: list[dict] = []
     try:
-        with open(fp_str, "r", encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
-                if not line.startswith("{"):
-                    continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                rtype = rec.get("type")
-                ts_raw = rec.get("created_at") or rec.get("timestamp") or ""
-                role = ""
-                txt = ""
-                if rtype in ("USER_INPUT", "user"):
+        for line in _iter_session_lines(Path(fp_str)):
+            if not line.startswith("{"):
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rtype = rec.get("type")
+            ts_raw = rec.get("created_at") or rec.get("timestamp") or ""
+            role = ""
+            txt = ""
+            if rtype == "user/message":
+                data_obj = rec.get("data") if isinstance(rec.get("data"), dict) else {}
+                src_obj = data_obj.get("source") if isinstance(data_obj.get("source"), dict) else {}
+                if str(src_obj.get("kind") or "") == "user":
                     role = "user"
-                    m_obj = rec.get("message") if isinstance(rec.get("message"), dict) else {}
-                    mc = m_obj.get("content")
-                    if isinstance(mc, list):
-                        mc = "\n".join(x.get("text", "") for x in mc if isinstance(x, dict) and x.get("text"))
-                    txt = str(rec.get("content") or rec.get("user_response") or mc or "")
-                    txt = WORKSPACE_STRIP_RE.sub("", txt)
-                    txt = re.sub(r"</?USER_REQUEST>", "", txt).strip()
-                elif rtype in ("PLANNER_RESPONSE", "assistant"):
-                    role = "assistant"
-                    m_obj = rec.get("message") if isinstance(rec.get("message"), dict) else {}
-                    mc = m_obj.get("content")
-                    if isinstance(mc, list):
-                        mc = "\n".join(x.get("text", "") for x in mc if isinstance(x, dict) and x.get("type") == "text")
-                    txt = str(rec.get("content") or mc or "").strip()
-                if role and txt and not txt.startswith("<CONTEXT_SUMMARY>"):
-                    clean_txt = SECRET_REDACT_RE.sub("[REDACTED]", txt)
-                    if len(clean_txt) > 900:
-                        clean_txt = clean_txt[:900] + "…"
-                    msgs.append({"role": role, "text": clean_txt, "time": str(ts_raw)[:19].replace("T", " ")})
+                    blocks = data_obj.get("content")
+                    if isinstance(blocks, list):
+                        txt = "\n".join(
+                            str(x.get("text") or "")
+                            for x in blocks
+                            if isinstance(x, dict) and x.get("type") == "text" and x.get("text")
+                        )
+                t_ms = rec.get("time")
+                if isinstance(t_ms, (int, float)) and t_ms > 0:
+                    try:
+                        ts_raw = dt.datetime.fromtimestamp(float(t_ms) / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
+                    except (OSError, OverflowError, ValueError):
+                        pass
+            elif rtype == "assistant/message":
+                role = "assistant"
+                data_obj = rec.get("data") if isinstance(rec.get("data"), dict) else {}
+                msg_obj = data_obj.get("message") if isinstance(data_obj.get("message"), dict) else {}
+                blocks = msg_obj.get("content")
+                if isinstance(blocks, list):
+                    txt = "\n".join(
+                        str(x.get("text") or "")
+                        for x in blocks
+                        if isinstance(x, dict) and x.get("type") == "text" and x.get("text")
+                    )
+                t_ms = rec.get("time")
+                if isinstance(t_ms, (int, float)) and t_ms > 0:
+                    try:
+                        ts_raw = dt.datetime.fromtimestamp(float(t_ms) / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
+                    except (OSError, OverflowError, ValueError):
+                        pass
+            elif rtype in ("USER_INPUT", "user"):
+                role = "user"
+                m_obj = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+                mc = m_obj.get("content")
+                if isinstance(mc, list):
+                    mc = "\n".join(x.get("text", "") for x in mc if isinstance(x, dict) and x.get("text"))
+                txt = str(rec.get("content") or rec.get("user_response") or mc or "")
+                txt = WORKSPACE_STRIP_RE.sub("", txt)
+                txt = re.sub(r"</?USER_REQUEST>", "", txt).strip()
+            elif rtype in ("PLANNER_RESPONSE", "assistant"):
+                role = "assistant"
+                m_obj = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+                mc = m_obj.get("content")
+                if isinstance(mc, list):
+                    mc = "\n".join(x.get("text", "") for x in mc if isinstance(x, dict) and x.get("type") == "text")
+                txt = str(rec.get("content") or mc or "").strip()
+            if role and txt and not txt.startswith("<CONTEXT_SUMMARY>"):
+                clean_txt = SECRET_REDACT_RE.sub("[REDACTED]", txt)
+                if len(clean_txt) > 900:
+                    clean_txt = clean_txt[:900] + "…"
+                msgs.append({"role": role, "text": clean_txt, "time": str(ts_raw)[:19].replace("T", " ")})
     except OSError:
         pass
 
@@ -1123,8 +1335,12 @@ def build_crew(world: dict, issues: dict, catalog: dict) -> tuple[list[dict], di
     for h in HOSTS:
         hid = h["id"]
         kind = h.get("kind") or "mac"
-        if kind == "mac":
-            units += C.from_launchd(hid, (world.get("inventory") or {}).get(hid), issues, now)
+        inv = (world.get("inventory") or {}).get(hid)
+        is_linux_host = kind == "linux" or h.get("os_kind") == "linux" or (h.get("local") and platform.system() == "Linux")
+        if kind == "mac" and not is_linux_host:
+            units += C.from_launchd(hid, inv, issues, now)
+        elif kind == "mac" or kind == "linux":
+            units += C.from_systemd(hid, inv, issues, now)
         elif kind == "gpu":
             units += C.from_windows(hid, raw.get(hid), catalog, now)
         elif kind == "nas-synology":
@@ -1263,6 +1479,22 @@ def resolve_demo_flag(query_str: str) -> tuple[bool, bool, int]:
     return bool(FORCE_DEMO or local_cnt == 0), auto_demo, local_cnt
 
 
+def refresh_local_inventory_into_world() -> None:
+    """实时刷新本机服务清单（systemd / Docker / LaunchAgents），服务启停后数秒内反映到总控台。"""
+    w = cache.get("world")
+    if not w:
+        return
+    for h in HOSTS:
+        if not h.get("local"):
+            continue
+        inv = collect_inventory_for(h)
+        if inv is None:
+            continue
+        with lock:
+            w.setdefault("inventory", {})[h["id"]] = inv
+            w["services_updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def live_loop() -> None:
     while True:
         time.sleep(5)
@@ -1270,11 +1502,15 @@ def live_loop() -> None:
             collect_live_once()
         except Exception as e:
             print("live loop error:", e, flush=True)
+        try:
+            refresh_local_inventory_into_world()
+        except Exception as e:
+            print("inventory refresh error:", e, flush=True)
 
 
 def world_loop() -> None:
     while True:
-        time.sleep(60)
+        time.sleep(30)
         try:
             collect_world_once()
         except Exception as e:
@@ -1892,8 +2128,10 @@ class Handler(SimpleHTTPRequestHandler):
                 cat = json.loads(CATALOG.read_text(encoding="utf-8"))
             except Exception:
                 cat = {}
+            fresh_nodes = build_nodes_meta()
             units, machines = build_crew(w, {}, cat)
             pub = {k: v for k, v in w.items() if k not in ("raw", "extra")}
+            pub["nodes"] = fresh_nodes
             pub["sessions"] = (live.get("data") or {}).get("sessions") or w.get("sessions")
             hl = {"issues": {}, "latest": None, "mtime": None}
             return self.send_json({

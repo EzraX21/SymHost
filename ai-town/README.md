@@ -63,6 +63,7 @@ xcodebuild -project ios/AITown.xcodeproj -scheme AITown -destination 'generic/pl
 ### 4. 本机 Token 账本与多机集群扩展（2 至 N 台节点）
 
 - **零外部依赖 Token 统计**：`gateway/usage/usage_collect.py` 原生扫描本机 `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`、`~/.claude/projects/**/*.jsonl` 与 `~/.codex/sessions/**/*.jsonl`，按官方 API 参考单价折算（本地开源模型 `qwen / deepseek / llama` 等自动按 `$0` 计费）。
+- **本机展示信息定制与运行中服务自动识别**：将 `config/local.example.json` 复制为 `config/local.json`（或 `~/.config/aitown-console/local.json`），即可覆盖本机节点在总控台与画廊中显示的 `name / code / shortRole / role / spec / image`，未填字段继续自动探测，保存后实时生效无需重启。Linux 节点会自动识别 systemd 用户级 / 系统级服务与定时器、Docker 容器及监听端口，并每 5 秒刷新一次，实时反映到卡片「在岗」计数与「驻机服务名册」。
 - **多机集群扩展**：默认单机模式下，iOS「机房」页与桌面总控台仅动态展示当前这台真机；如需接入多台 Mac、Windows RTX GPU 工作站或 Linux / NAS：
   1. 将 `config/hosts.example.json` 复制为 `config/hosts.json`，按实际局域网主机名或 IP 编辑 `hosts` 数组。
   2. 在远端计算节点运行只读单机探针：`python3 fleet/fleet_agent.py node2 --port 18801`。

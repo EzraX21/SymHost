@@ -4,10 +4,11 @@
 
 ## 核心特性
 
-1. **单机开箱直扫四大原生数据源**：
+1. **单机开箱直扫五大原生数据源**：
    - `antigravity`：`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` + `conversation_summaries.db`
    - `claude_code`：`~/.claude/projects/**/*.jsonl`（自动剥离 `tool_use` / `tool_result`、`thinking` 与 `isMeta` 系统注入）
    - `codex`：`~/.codex/sessions/**/*.jsonl`（自动剥离函数调用、`reasoning` 与 `<INSTRUCTIONS>` 环境包装）
+   - `dsh`：`~/.dsh/sessions/**/session.v*.jsonl(.zstd)`（DeepSeek Harness；只取 `source.kind=user` 的真人发言与 `assistant/message` 正文块，剔除 `reasoning`、`tool-call` 及定时任务/环境上下文注入；`.zstd` 自动调用本机 `zstd` 解压）
    - `memory_md`：`~/.claude/projects/*/memory/*.md`、`~/.agents/memory/*.md` 及 `CHAT_RECALL_MEMORY_DIRS`
 2. **跨会话主动联想与双目录 Skill 挂载**：
    - `--install-skill` 同时安装技能至 `~/.agents/skills/chat-recall/` 与 `~/.claude/skills/chat-recall/`；
@@ -56,6 +57,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallSkill -EnableProa
 - `CHAT_RECALL_ANTIGRAVITY_HOME`：自定义 Antigravity 数据根目录（默认 `~/.gemini/antigravity`）
 - `CHAT_RECALL_CLAUDE_PROJECTS_DIR`：自定义 Claude Code 项目日志目录（默认 `~/.claude/projects`）
 - `CHAT_RECALL_CODEX_SESSIONS_DIR`：自定义 Codex 会话日志目录（默认 `~/.codex/sessions`）
+- `CHAT_RECALL_DSH_DIR`：自定义 dsh 会话日志目录（默认 `$DSH_HOME/sessions` 或 `~/.dsh/sessions`）
 - `CHAT_RECALL_MEMORY_DIRS`：额外 Markdown 记忆目录列表（macOS / Linux 下以英文冒号 `:` 分隔；**Windows 下以英文分号 `;` 分隔**）
 - `CHAT_RECALL_METABOT_JSONL`：额外 Bot JSONL 日志路径列表（macOS / Linux 以 `:` 分隔；**Windows 以 `;` 分隔**）
 - `CHAT_RECALL_CLAUDE_EXPORT_JSON`：可选导入 Claude 网页版导出的 `conversations.json`

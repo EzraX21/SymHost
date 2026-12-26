@@ -659,8 +659,8 @@ function renderOverview() {
       }
       return `<div class="mach-card ${sb ? 'is-standby' : ''}" data-act="infra:${id}">
         <div class="mach-stage">${m.nas ? nasMiniChassisHTML(id, m.nas) : `<img src="${m.img}" alt="${esc(m.name)}">`}</div>
-        <div class="mach-name">${esc(m.name)}</div>
-        <div class="mach-role">${esc(m.shortRole)}</div>
+        <div class="mach-name" title="${esc(m.name)}">${esc(m.name)}</div>
+        <div class="mach-role" title="${esc(m.shortRole)}">${esc(m.shortRole)}</div>
         <div class="mach-metric">${esc(metric)}<small>${esc(unit)}</small></div>
         <div class="mach-bar"><i class="${pct >= 88 ? 'is-hot' : ''}" style="width:${sb ? 0 : Math.max(5, pct)}%"></i></div>
         <div class="mach-foot">${esc(foot)}</div>
@@ -2175,7 +2175,7 @@ async function checkVersion() {
   if (!STILL) {
     setInterval(pollLive, 5000);
     setInterval(loadHub, 15000);
-    setInterval(loadAllData, 30000);
+    setInterval(loadAllData, 10000);
     checkVersion();
     setInterval(checkVersion, 6000);
   }

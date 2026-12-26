@@ -2,17 +2,18 @@
 """
 chat-recall: 零外部依赖的本地全端 AI 对话与记忆 SQLite FTS5 毫秒级检索引擎。
 
-单机开箱直扫四大原生数据源（支持环境变量覆盖目录）：
+单机开箱直扫五大原生数据源（支持环境变量覆盖目录）：
   1. antigravity  — ~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl
                     + conversation_summaries.db（标题/时间元数据与无 transcript 旧会话兜底）
   2. claude_code  — ~/.claude/projects/**/*.jsonl（提取 user/assistant 纯净对话，剔除 tool_use/tool_result 与 isMeta 注入）
   3. codex        — ~/.codex/sessions/**/*.jsonl（提取 user/assistant 对话，剔除函数调用、reasoning 与指令包装）
-  4. memory_md    — ~/.claude/projects/*/memory/*.md、~/.agents/memory/*.md 及 CHAT_RECALL_MEMORY_DIRS
+  4. dsh          — ~/.dsh/sessions/**/session.v*.jsonl(.zstd)（DeepSeek Harness：仅取 source.kind=user 的真人发言与 assistant 正文块，剔除 reasoning 与 tool-call）
+  5. memory_md    — ~/.claude/projects/*/memory/*.md、~/.agents/memory/*.md 及 CHAT_RECALL_MEMORY_DIRS
 
 可选扩展数据源（按环境变量按需启用）：
-  5. metabot       — ~/.metabot/{sessions.db,activity.db} 及 CHAT_RECALL_METABOT_JSONL
-  6. claude_export — CHAT_RECALL_CLAUDE_EXPORT_JSON 指定的 Claude 网页导出 conversations.json
-  7. palimpsest    — CHAT_RECALL_PALIMPSEST_DSN (PostgreSQL) 或 CHAT_RECALL_PALIMPSEST_JSONL
+  6. metabot       — ~/.metabot/{sessions.db,activity.db} 及 CHAT_RECALL_METABOT_JSONL
+  7. claude_export — CHAT_RECALL_CLAUDE_EXPORT_JSON 指定的 Claude 网页导出 conversations.json
+  8. palimpsest    — CHAT_RECALL_PALIMPSEST_DSN (PostgreSQL) 或 CHAT_RECALL_PALIMPSEST_JSONL
 
 中日英混合检索方案：
   SQLite FTS5 (unicode61) + 预处理 CJK Bigram 索引列 + 原文子串二次精校。
@@ -25,6 +26,7 @@ from __future__ import annotations
 import argparse
 import glob
 import hashlib
+import io
 import json
 import math
 import os
@@ -43,7 +45,7 @@ DEFAULT_DB = os.environ.get("CHAT_RECALL_DB") or os.path.expanduser(
 )
 
 EMPTY_DB_HUMAN_GUIDE = (
-    "尚未在 ~/.gemini / ~/.claude / ~/.codex 发现本地对话记录，"
+    "尚未在 ~/.gemini / ~/.claude / ~/.codex / ~/.dsh 发现本地对话记录，"
     "开启任意一段 AI 对话后再运行 recall sync 即可检索。"
 )
 
@@ -890,6 +892,199 @@ def sync_codex(conn: sqlite3.Connection, force: bool = False) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 3b. DeepSeek Harness (dsh) 原生增量采集器
+#     ~/.dsh/sessions/<encoded-cwd>/<session-id>/session.v*.jsonl.zstd
+# ---------------------------------------------------------------------------
+
+
+def _iter_dsh_lines(path: Path):
+    """逐行读取 dsh 会话文件：原生 .jsonl 直接读，.zstd 依次尝试 Python 3.14 标准库 / zstandard / zstd CLI。"""
+    if not path.name.lower().endswith(".zstd"):
+        with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                yield line
+        return
+
+    try:
+        from compression import zstd as _std_zstd  # type: ignore  # Python 3.14+
+
+        with path.open("rb") as fh:
+            with _std_zstd.ZstdFile(fh, "rb") as reader:
+                text_stream = io.TextIOWrapper(reader, encoding="utf-8", errors="ignore")
+                for line in text_stream:
+                    yield line
+        return
+    except ImportError:
+        pass
+
+    try:
+        import zstandard  # type: ignore
+
+        with path.open("rb") as fh:
+            dctx = zstandard.ZstdDecompressor()
+            with dctx.stream_reader(fh) as reader:
+                text_stream = io.TextIOWrapper(reader, encoding="utf-8", errors="ignore")
+                for line in text_stream:
+                    yield line
+        return
+    except ImportError:
+        pass
+
+    zstd_bin = shutil.which("zstd")
+    if not zstd_bin:
+        raise OSError("zstd 解压工具不可用")
+    proc = subprocess.Popen(
+        [zstd_bin, "-dc", str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+    )
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            yield line
+    finally:
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def _dsh_sessions_root() -> Path:
+    explicit = os.environ.get("CHAT_RECALL_DSH_DIR", "").strip()
+    if explicit:
+        return Path(os.path.expanduser(explicit))
+    dsh_home = os.environ.get("DSH_HOME", "").strip()
+    base = Path(os.path.expanduser(dsh_home)) if dsh_home else (Path.home() / ".dsh")
+    return base / "sessions"
+
+
+def _discover_dsh_files(root: Path) -> list[Path]:
+    found: dict[str, Path] = {}
+    for pattern in ("session.v*.jsonl.zstd", "session.v*.jsonl", "*.jsonl.zstd", "*.jsonl"):
+        for p in _safe_rglob(root, pattern):
+            if _is_safe_log_path(p):
+                found[str(p)] = p
+    return sorted(found.values())
+
+
+def sync_dsh(conn: sqlite3.Connection, force: bool = False) -> dict:
+    sessions_root = _dsh_sessions_root()
+    stats = {"files_checked": 0, "files_updated": 0, "msgs_added": 0}
+
+    active_keys: set[str] = set()
+    for path in _discover_dsh_files(sessions_root):
+        if not path.is_file():
+            continue
+        try:
+            st = path.stat()
+            rel = str(path.relative_to(sessions_root))
+        except (OSError, ValueError):
+            continue
+
+        stats["files_checked"] += 1
+        source_key = f"dsh:{rel}"
+        active_keys.add(source_key)
+        if not need_sync(conn, source_key, st.st_mtime, st.st_size, force):
+            continue
+
+        conv_id = path.parent.name
+        cwd_label = ""
+        session_title = ""
+        first_user_title = ""
+        records: list[tuple] = []
+        step_idx = 0
+        fallback_ts = normalize_iso(st.st_mtime)
+
+        try:
+            for line in _iter_dsh_lines(path):
+                line = line.strip()
+                if not line or not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+
+                ev_type = str(obj.get("type") or "")
+                data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+
+                if ev_type == "session":
+                    sid = obj.get("id") if isinstance(obj.get("id"), str) else data.get("id")
+                    if isinstance(sid, str) and sid.strip():
+                        conv_id = sid.strip()
+                    cwd = obj.get("cwd") if isinstance(obj.get("cwd"), str) else data.get("cwd")
+                    if isinstance(cwd, str) and cwd.strip():
+                        cwd_label = os.path.basename(cwd.rstrip("/\\")) or ""
+                    continue
+
+                if ev_type == "session/title":
+                    t = data.get("title")
+                    if isinstance(t, str) and t.strip():
+                        session_title = t.strip()
+                    continue
+
+                role = ""
+                content: Any = None
+                if ev_type == "user/message":
+                    # 只保留真人输入：剔除 time-context / runtime-context / working-directory /
+                    # skill-catalog / agent-instructions / schedule 等系统注入来源
+                    src = data.get("source") if isinstance(data.get("source"), dict) else {}
+                    if str(src.get("kind") or "") != "user":
+                        continue
+                    role = "user"
+                    content = data.get("content")
+                elif ev_type == "assistant/message":
+                    msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+                    role = "assistant"
+                    content = msg.get("content")
+                else:
+                    continue
+
+                text, only_tool = extract_content_text(content)
+                if only_tool or not text:
+                    continue
+
+                created = normalize_iso(obj.get("time")) or fallback_ts
+                if role == "user" and not first_user_title:
+                    first_user_title = text.splitlines()[0][:50].strip()
+
+                records.append(("dsh", conv_id, "", role, step_idx, created, text, source_key))
+                step_idx += 1
+        except (OSError, ValueError):
+            active_keys.discard(source_key)
+            continue
+
+        if not cwd_label:
+            cwd_label = path.parent.parent.name.strip("-").split("-")[-1] or "dsh"
+            if len(cwd_label) > 36:
+                cwd_label = cwd_label[-36:]
+        heading = session_title or first_user_title
+        title = f"[{cwd_label}] {heading}".strip() if heading else f"[{cwd_label}]"
+        records = [(r[0], conv_id, title, r[3], r[4], r[5], r[6], r[7]) for r in records]
+
+        delete_by_source_key(conn, source_key)
+        stats["msgs_added"] += insert_messages(conn, records)
+        mark_synced(conn, source_key, st.st_mtime, st.st_size)
+        stats["files_updated"] += 1
+
+    prune_removed_keys(conn, "dsh:", active_keys)
+    return stats
+
+
+# ---------------------------------------------------------------------------
 # 4. Markdown 记忆库原生自动发现采集器 (memory_md)
 # ---------------------------------------------------------------------------
 
@@ -1406,6 +1601,7 @@ def run_sync(db_path: str, force: bool = False, quiet: bool = False, agent_mode:
         summary["antigravity"] = sync_antigravity(conn, force=force)
         summary["claude_code"] = sync_claude_code(conn, force=force)
         summary["codex"] = sync_codex(conn, force=force)
+        summary["dsh"] = sync_dsh(conn, force=force)
         summary["memory_md"] = sync_memory_docs(conn, force=force)
         metabot_res = sync_metabot(conn, force=force)
         if metabot_res["files_checked"] > 0:

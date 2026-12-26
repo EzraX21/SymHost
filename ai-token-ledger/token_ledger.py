@@ -39,6 +39,7 @@ def _add_common_args(p: argparse.ArgumentParser, *, default_period: str = "today
     p.add_argument("--antigravity-dir", type=str, default=None, help="Override ~/.gemini/antigravity/brain path")
     p.add_argument("--claude-dir", type=str, default=None, help="Override ~/.claude/projects path")
     p.add_argument("--codex-dir", type=str, default=None, help="Override ~/.codex path")
+    p.add_argument("--dsh-dir", type=str, default=None, help="Override ~/.dsh (DeepSeek Harness) path")
     p.add_argument("--no-codex-sqlite", action="store_true", help="Disable Codex state_5.sqlite fallback")
     p.add_argument("--pg-dsn", type=str, default=None, help="Optional Sub2API PostgreSQL DSN (or env SUB2API_PG_DSN)")
     p.add_argument("--sub2api-config", type=str, default=None, help="Optional Sub2API config.yaml path")
@@ -69,6 +70,7 @@ def _run_collection(
         antigravity_dir=args.antigravity_dir,
         claude_dir=args.claude_dir,
         codex_dir=args.codex_dir,
+        dsh_dir=getattr(args, "dsh_dir", None),
         include_codex_sqlite=not getattr(args, "no_codex_sqlite", False),
         pg_dsn=args.pg_dsn,
         sub2api_config=args.sub2api_config,

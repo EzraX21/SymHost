@@ -287,6 +287,68 @@ def from_synology(raw, now):
     return out
 
 
+# ── Linux systemd 服务 / 定时器 / Docker 容器 ───────────────────────────
+def from_systemd(host, items, issues, now):
+    out = []
+    for x in items or []:
+        if not isinstance(x, dict):
+            continue
+        label = x.get("label") or x.get("unit") or ""
+        if not label:
+            continue
+        kind = x.get("kind") or "systemd"
+        is_managed = bool(x.get("managed", False))
+        u = {"id": f"{host}:{label}", "machine": host, "kind": kind, "key": label,
+             "schedule": "", "log": None, "cmd": x.get("cmd") or "", "ports": x.get("ports") or [],
+             "managed": is_managed,
+             "issue_key": f"{kind}:{host}:{label}" if is_managed else ""}
+        active = str(x.get("active") or "")
+        sub = str(x.get("sub") or "")
+        result = str(x.get("result") or "")
+        unit_file_state = str(x.get("unit_file_state") or "")
+
+        if kind == "docker":
+            up = bool(x.get("up", active == "active"))
+            u["state"], u["state_text"] = ("on", "在岗") if up else ("off", "容器已停止")
+            u["schedule"] = "常驻"
+            u["today"] = {"n": None, "basis": "常驻，全天在岗"}
+        elif x.get("timer"):
+            u["schedule"] = x.get("schedule") or "定时"
+            next_el, last_tr = x.get("next_elapse"), x.get("last_trigger")
+            if unit_file_state == "disabled" and active != "active":
+                u["state"], u["state_text"] = "off", "定时器已停用"
+            elif active == "active" or next_el:
+                u["state"], u["state_text"] = "rest", "等下一班"
+            else:
+                u["state"], u["state_text"] = "off", "定时器未启用"
+            if next_el:
+                u["next"] = int(next_el)
+            if last_tr:
+                u["last"] = {"ts": int(last_tr), "text": "上次已触发"}
+            u["today"] = {"n": None, "basis": u["schedule"]}
+        else:
+            if active == "active" and sub == "running":
+                u["state"], u["state_text"] = "on", "在岗"
+                if x.get("started"):
+                    u["since"] = x.get("started")
+                u["schedule"] = "常驻"
+                u["today"] = {"n": None, "basis": "常驻，全天在岗"}
+            elif active == "failed" or (result not in ("", "success")):
+                u["state"], u["state_text"] = "sick", f"运行异常（{result or active or 'failed'}）"
+                u["schedule"] = "常驻"
+                u["today"] = {"n": None, "basis": "常驻，全天在岗"}
+            elif unit_file_state == "enabled":
+                u["state"], u["state_text"] = "rest", "等下一班"
+                u["schedule"] = "按需触发"
+                u["today"] = {"n": None, "basis": "按需触发"}
+            else:
+                u["state"], u["state_text"] = "off", "未运行"
+                u["schedule"] = "手动"
+                u["today"] = {"n": None, "basis": ""}
+        out.append(u)
+    return out
+
+
 # ── 飞牛：自建 systemd 定时器 + Docker 容器 ─────────────────────────────
 def parse_fnos(text):
     if not text:

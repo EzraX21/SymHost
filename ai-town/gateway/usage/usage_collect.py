@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """AI 小镇内置独立 Token 用量采集器（纯 Python 标准库，零外部依赖，抗畸形日志）。
 
-原生扫描当前主机本地三类 AI 编程工具会话日志：
+原生扫描当前主机本地四类 AI 编程工具会话日志：
 1. Google Antigravity：
    - ~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl
    - ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl
@@ -9,6 +9,8 @@
    - ~/.claude/projects/**/*.jsonl
 3. OpenAI Codex CLI（支持 token_count 事件增量与单轮 usage 结构）：
    - ~/.codex/sessions/**/*.jsonl
+4. DeepSeek Harness dsh（zstd 压缩 JSONL，按 message.id 去重）：
+   - ~/.dsh/sessions/**/session.v*.jsonl.zstd
 
 用法：
   python3 usage_collect.py [--days 31] [--out ~/.config/aitown-gate/usage.json] [--quiet]
@@ -22,7 +24,9 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -570,6 +574,135 @@ def scan_codex_cli(ledger: Ledger, min_mtime: float) -> int:
     return scanned
 
 
+def _iter_dsh_session_lines(fp_str: str):
+    """逐行读取 dsh 会话文件（支持未压缩 .jsonl 与 .jsonl.zstd）。"""
+    if not fp_str.lower().endswith(".zstd"):
+        with open(fp_str, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                yield line
+        return
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin:
+        proc = subprocess.Popen(
+            [zstd_bin, "-dc", fp_str],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+        )
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                yield line
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        return
+    try:
+        import zstandard  # type: ignore
+    except ImportError as exc:
+        raise OSError("zstd decoder unavailable") from exc
+    import io
+
+    with open(fp_str, "rb") as raw:
+        dctx = zstandard.ZstdDecompressor()
+        with dctx.stream_reader(raw) as reader:
+            text_stream = io.TextIOWrapper(reader, encoding="utf-8", errors="ignore")
+            for line in text_stream:
+                yield line
+
+
+def scan_dsh(ledger: Ledger, min_mtime: float) -> int:
+    """DeepSeek Harness (dsh) 会话扫描：~/.dsh/sessions/**/session.v*.jsonl.zstd"""
+    try:
+        dsh_home = os.environ.get("DSH_HOME", "").strip() or str(Path.home() / ".dsh")
+        root = Path(os.path.expanduser(dsh_home)) / "sessions"
+        if not root.is_dir():
+            return 0
+        candidates = glob.glob(str(root / "**" / "*.jsonl*"), recursive=True)
+    except OSError:
+        return 0
+    seen_msg_ids: set[str] = set()
+    scanned = 0
+    for fp_str in sorted(candidates):
+        low = fp_str.lower()
+        if not (low.endswith(".jsonl.zstd") or low.endswith(".jsonl")):
+            continue
+        try:
+            if os.path.getmtime(fp_str) < min_mtime:
+                continue
+        except OSError:
+            continue
+        scanned += 1
+        sid = os.path.basename(os.path.dirname(fp_str)) or Path(fp_str).stem
+        proj = "dsh"
+        model = "deepseek-flash"
+        try:
+            for line in _iter_dsh_session_lines(fp_str):
+                if not line or line[0] != "{":
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                rtype = rec.get("type")
+                data = _as_dict(rec.get("data"))
+                if rtype == "session":
+                    meta_id = rec.get("id") if isinstance(rec.get("id"), str) else data.get("id")
+                    if isinstance(meta_id, str) and meta_id.strip():
+                        sid = meta_id.strip()
+                    cwd_v = rec.get("cwd") if isinstance(rec.get("cwd"), str) else data.get("cwd")
+                    if isinstance(cwd_v, str) and cwd_v.strip():
+                        proj = clean_project_name(cwd_v, "dsh")
+                    continue
+                if rtype != "assistant/message":
+                    continue
+                u = _as_dict(data.get("usage"))
+                if not u:
+                    continue
+                msg = _as_dict(data.get("message"))
+                mid = msg.get("id")
+                if isinstance(mid, (str, int)) and str(mid):
+                    key = str(mid)
+                    if key in seen_msg_ids:
+                        continue
+                    seen_msg_ids.add(key)
+                src = _as_dict(msg.get("source"))
+                raw_m = src.get("model")
+                if isinstance(raw_m, str) and raw_m.strip():
+                    model = raw_m.strip()
+                d_str = parse_local_day(rec.get("time"))
+                if not d_str:
+                    continue
+                ledger.add(
+                    d_str=d_str,
+                    account="dsh",
+                    model=model,
+                    project=proj,
+                    sid=sid,
+                    inp=_safe_int(u.get("inputTokens")),
+                    out=_safe_int(u.get("outputTokens")),
+                    cwrite=_safe_int(u.get("cacheWriteTokens")),
+                    cread=_safe_int(u.get("cacheReadTokens")),
+                )
+        except OSError:
+            continue
+    return scanned
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="AI 小镇内置本地 Token 用量采集器")
     ap.add_argument("--days", type=int, default=31, help="统计最近 N 天（默认 31）")
@@ -592,6 +725,7 @@ def main() -> None:
     n_agy = scan_antigravity(ledger, min_mtime)
     n_cc = scan_claude_code(ledger, min_mtime)
     n_cx = scan_codex_cli(ledger, min_mtime)
+    n_dsh = scan_dsh(ledger, min_mtime)
 
     out_days = ledger.finalize_days(days_n, now)
     try:
@@ -603,7 +737,7 @@ def main() -> None:
         "generated": int(time.time() * 1000),
         "tz": "Asia/Shanghai",
         "usd_cny": 7.25,
-        "basis": "本机 Antigravity / Claude Code / Codex CLI 会话日志（按官方 API 标价折算，开源模型按 $0 计）",
+        "basis": "本机 Antigravity / Claude Code / Codex CLI / DeepSeek Harness (dsh) 会话日志（按官方 API 标价折算，开源模型按 $0 计）",
         "host": host_name,
         "days": out_days,
         "checks": {
@@ -617,6 +751,7 @@ def main() -> None:
             "antigravity_files": n_agy,
             "claude_code_files": n_cc,
             "codex_cli_files": n_cx,
+            "dsh_files": n_dsh,
         },
         "elapsed_s": round(time.time() - t0, 3),
         "recomputed_days": sum(1 for d in out_days if d["total_tokens"] > 0),

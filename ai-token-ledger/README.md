@@ -28,6 +28,7 @@ python token_ledger.py card --demo --out .\demo-ledger.card.png
    - **Google Antigravity（`collectors/antigravity.py`）**：自动扫描 `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`，解析每条 `PLANNER_RESPONSE` 与 `CHECKPOINT` 等含 Token 步骤的 `created_at`、`model`、`input_tokens`、`cache_read_tokens`、`output_tokens`，严格按 `(conversation_id, step_index)` 去重，支持同会话检查点模型自动继承与模型家族归类（Gemini 4 Carbon / Neon / Hydrogen / Helium、Gemini 2.5 Pro / Flash 及内置 Claude 模型池）。
    - **Claude Code（`collectors/claude_code.py`）**：自动扫描 `~/.claude/projects/**/*.jsonl`，严格按 `message.id` 聚合最终快照（彻底杜绝流式续写与转录重放导致的翻倍虚高），细分 5 分钟与 1 小时缓存写入（`ephemeral_1h_input_tokens`）差异化计价。
    - **OpenAI Codex CLI（`collectors/codex_cli.py`）**：自动扫描 `~/.codex/sessions/**/*.jsonl` 与可选已归档 `state_5.sqlite`，精确将嵌在 `input_tokens` 内的 `cached_input_tokens` 拆分进 `cache_read` 桶，防止未命中输入费用虚高，并自动按模型前缀区分 OpenAI 云端模型（`gpt*` / `o1*` / `o3*` / `o4*` / `codex*`）与本地开源推理模型（`qwen*` / `llama*` / `deepseek*` / `glm*`）。
+   - **DeepSeek Harness dsh（`collectors/dsh.py`）**：自动扫描 `~/.dsh/sessions/**/session.v*.jsonl.zstd`（自动调用本机 `zstd` 解压），从 `assistant/message` 读取四桶用量（`inputTokens` / `outputTokens` / `cacheReadTokens` / `cacheWriteTokens`，与 `totalTokens` 恒等），按 `message.id` 去重重放记录，默认读 `$DSH_HOME` 或 `~/.dsh`。
    - **Sub2API PostgreSQL 网关（`collectors/sub2api_pg.py`，可选插件）**：配置 `SUB2API_PG_DSN` 或 `config.yaml` 时读取 `usage_logs`，并按 `session_id` 与本地 `claude_code` / `codex_cli` 会话执行零交集排他去重——凡已在网关记账的会话，本地订阅侧自动跳过，绝不双计；未配置网关时终端与网页自动隐藏网关行，保持界面清爽。
    - **可选跨机 SSH 汇总（`collectors/ssh_fleet.py`）**：通过 `config/hosts.json`（参考 `config/hosts.example.json`）配置多台开发机（台式工作站 + 笔记本 + 远程主机），通过 SSH 标准输入动态投递纯标准库采集逻辑（完整兼容 macOS 原生 `/usr/bin/python3` 3.9.6 非登录 SSH 环境），远端无需预装；未配置时默认零配置秒扫本机。
 
@@ -161,6 +162,7 @@ ai-token-ledger/
 │   ├── antigravity.py          # Google Antigravity 本地转录采集与去重
 │   ├── claude_code.py          # Claude Code 转录采集、message.id 去重与 1h 缓存细分
 │   ├── codex_cli.py            # Codex CLI 会话与 SQLite 采集、缓存输入拆分与本地模型分流
+│   ├── dsh.py                  # DeepSeek Harness (dsh) zstd 会话采集、message.id 去重与四桶用量
 │   ├── sub2api_pg.py           # 可选 Sub2API PostgreSQL 采集与网关 session_id 提取
 │   └── ssh_fleet.py            # 可选免安装跨机 SSH 汇总器 (兼容 Python 3.9+)
 ├── ledger/

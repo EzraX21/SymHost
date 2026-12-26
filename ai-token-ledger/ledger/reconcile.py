@@ -11,6 +11,7 @@ from collectors import CollectorResult, DEFAULT_TZ
 from collectors.antigravity import collect_antigravity
 from collectors.claude_code import collect_claude_code
 from collectors.codex_cli import collect_codex_cli
+from collectors.dsh import collect_dsh
 from collectors.ssh_fleet import collect_remote_hosts, load_hosts_config
 from collectors.sub2api_pg import collect_sub2api_pg
 from ledger.demo_data import build_demo_results
@@ -20,6 +21,7 @@ SOURCE_LABELS = {
     "antigravity": "Google Antigravity",
     "claude_code": "Claude Code",
     "codex_cli": "OpenAI Codex CLI",
+    "dsh": "DeepSeek Harness (dsh)",
     "sub2api_pg": "Sub2API Gateway",
 }
 
@@ -118,7 +120,7 @@ def aggregate_results(
     for cr in results:
         if cr.source == "sub2api_pg":
             gateway_sessions |= cr.gateway_sessions
-        elif cr.source in ("claude_code", "codex_cli"):
+        elif cr.source in ("claude_code", "codex_cli", "dsh"):
             local_cli_sessions |= cr.counted_sessions
 
     overlap_sessions = sorted(local_cli_sessions & gateway_sessions)
@@ -583,6 +585,7 @@ def collect_and_reconcile(
     antigravity_dir: Path | str | None = None,
     claude_dir: Path | str | None = None,
     codex_dir: Path | str | None = None,
+    dsh_dir: Path | str | None = None,
     include_codex_sqlite: bool = True,
     pg_dsn: str | None = None,
     sub2api_config: Path | str | None = None,
@@ -660,6 +663,16 @@ def collect_and_reconcile(
                 end_dt=end_dt,
                 skip_sessions=gateway_sessions,
                 include_sqlite=include_codex_sqlite,
+                tz=tz,
+                host_label=local_label,
+            )
+        )
+        results.append(
+            collect_dsh(
+                dsh_dir,
+                start_dt=start_dt,
+                end_dt=end_dt,
+                skip_sessions=gateway_sessions,
                 tz=tz,
                 host_label=local_label,
             )

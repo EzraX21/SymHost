@@ -19,6 +19,7 @@ from pathlib import Path
 from collectors.antigravity import classify_antigravity_family, collect_antigravity
 from collectors.claude_code import collect_claude_code
 from collectors.codex_cli import classify_codex_model, collect_codex_cli
+from collectors.dsh import classify_dsh_model, collect_dsh
 from collectors.ssh_fleet import _build_remote_bundle
 from collectors.sub2api_pg import collect_sub2api_pg
 from ledger.card_renderer import build_card_html, find_chrome_binary, render_card
@@ -335,6 +336,140 @@ class TestCollectorsAndDeduplication(unittest.TestCase):
             self.assertEqual(dep_gpt, "cloud")
             self.assertEqual(dep_ds, "local_oss")
 
+    def test_dsh_collector_dedup_buckets_and_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dsh_home = Path(tmp) / ".dsh"
+            sdir = dsh_home / "sessions" / "--home-u-proj--" / "session-11111111"
+            sdir.mkdir(parents=True)
+
+            rows = [
+                {
+                    "type": "session",
+                    "version": 4,
+                    "id": "session-11111111",
+                    "createdAt": 1796463603666,
+                    "cwd": "/home/u/proj",
+                },
+                {
+                    "type": "user/message",
+                    "seq": 1,
+                    "time": 1796463607500,
+                    "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "hi"}]},
+                },
+                {
+                    "type": "assistant/message",
+                    "seq": 2,
+                    "time": 1796463608000,
+                    "data": {
+                        "message": {
+                            "role": "assistant",
+                            "id": "msg-a",
+                            "content": [{"type": "text", "text": "done"}],
+                            "source": {"kind": "model", "provider": "free-api", "model": "deepseek/deepseek-flash"},
+                        },
+                        "usage": {
+                            "inputTokens": 100,
+                            "outputTokens": 20,
+                            "cacheReadTokens": 50,
+                            "cacheWriteTokens": 0,
+                            "totalTokens": 170,
+                        },
+                    },
+                },
+                # replay of the same assistant message id with identical usage -> must be deduplicated
+                {
+                    "type": "assistant/message",
+                    "seq": 2,
+                    "time": 1796463608000,
+                    "data": {
+                        "message": {
+                            "role": "assistant",
+                            "id": "msg-a",
+                            "content": [{"type": "text", "text": "done"}],
+                            "source": {"kind": "model", "provider": "free-api", "model": "deepseek/deepseek-flash"},
+                        },
+                        "usage": {
+                            "inputTokens": 100,
+                            "outputTokens": 20,
+                            "cacheReadTokens": 50,
+                            "cacheWriteTokens": 0,
+                            "totalTokens": 170,
+                        },
+                    },
+                },
+                {
+                    "type": "assistant/message",
+                    "seq": 3,
+                    "time": 1796463609000,
+                    "data": {
+                        "message": {
+                            "role": "assistant",
+                            "id": "msg-b",
+                            "content": [{"type": "text", "text": "second"}],
+                            "source": {"kind": "model", "provider": "deepseek-official", "model": "deepseek-flash"},
+                        },
+                        "usage": {
+                            "inputTokens": 10,
+                            "outputTokens": 2,
+                            "cacheReadTokens": 0,
+                            "cacheWriteTokens": 5,
+                            "totalTokens": 17,
+                        },
+                    },
+                },
+            ]
+            (sdir / "session.v4.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8"
+            )
+
+            res = collect_dsh(dsh_home)
+            self.assertTrue(res.available)
+            self.assertEqual(res.files_scanned, 1)
+            self.assertEqual(res.deduplicated_records, 1)
+            self.assertEqual(res.counted_sessions, {"session-11111111"})
+            self.assertEqual(len(res.events), 2)
+            self.assertEqual(sum(e.input_tokens for e in res.events), 110)
+            self.assertEqual(sum(e.output_tokens for e in res.events), 22)
+            self.assertEqual(sum(e.cache_read_tokens for e in res.events), 50)
+            self.assertEqual(sum(e.cache_write_tokens for e in res.events), 5)
+            self.assertEqual(sum(e.total_tokens for e in res.events), 187)
+            for ev in res.events:
+                self.assertEqual(
+                    ev.input_tokens + ev.output_tokens + ev.cache_write_tokens + ev.cache_read_tokens,
+                    ev.total_tokens,
+                )
+                self.assertEqual(ev.project, "/home/u/proj")
+            self.assertEqual(
+                res.events[0].input_tokens + res.events[0].output_tokens + res.events[0].cache_read_tokens,
+                170,
+            )
+            self.assertEqual(classify_dsh_model("deepseek/deepseek-flash", "free-api"), ("deepseek/deepseek-flash", "local_oss"))
+            self.assertEqual(classify_dsh_model("claude-sonnet-5", "anthropic"), ("claude-sonnet-5", "cloud"))
+
+            # skip_sessions dedups against gateway sessions
+            skipped = collect_dsh(dsh_home, skip_sessions={"session-11111111"})
+            self.assertEqual(skipped.events, [])
+            self.assertEqual(skipped.skipped_gateway_sessions, 1)
+
+            # Missing dsh directory must be reported as unavailable, never raise
+            missing = collect_dsh(Path(tmp) / "nope")
+            self.assertFalse(missing.available)
+
+            # End-to-end aggregation + hard reconciliation includes dsh
+            report = collect_and_reconcile(
+                period="all",
+                antigravity_dir=Path(tmp) / "no-ag",
+                claude_dir=Path(tmp) / "no-cc",
+                codex_dir=Path(tmp) / "no-cx",
+                dsh_dir=dsh_home,
+                include_codex_sqlite=False,
+            )
+            dsh_src = next(s for s in report["sources"] if s["source"] == "dsh")
+            self.assertTrue(dsh_src["available"])
+            self.assertEqual(dsh_src["total_tokens"], 187)
+            self.assertEqual(dsh_src["sessions_count"], 1)
+            verify_reconciliation(report)
+
     def test_cross_gateway_session_dedup_and_hard_reconciliation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             gw_conn = sqlite3.connect(":memory:")
@@ -550,6 +685,7 @@ class TestFuzzDemoAndEdgeCases(unittest.TestCase):
                     antigravity_dir=base / "ag",
                     claude_dir=base / "cc",
                     codex_dir=base / "cx",
+                    dsh_dir=base / "no-dsh",
                 )
                 self.assertTrue(report["reconciliation"]["passed"])
                 # AG: (1200+800+400) + 250 = 2650; CC: 2000+500+3000 = 5500; CX: 5000+600 = 5600
@@ -580,6 +716,7 @@ class TestFuzzDemoAndEdgeCases(unittest.TestCase):
                 antigravity_dir=empty_base / "no-ag",
                 claude_dir=empty_base / "no-cc",
                 codex_dir=empty_base / "no-cx",
+                dsh_dir=empty_base / "no-dsh",
             )
             self.assertEqual(empty_rep["totals"]["total_tokens"], 0)
             summary_txt = format_summary_text(empty_rep)
@@ -612,6 +749,7 @@ class TestFuzzDemoAndEdgeCases(unittest.TestCase):
                 antigravity_dir=empty_base / "no-ag",
                 claude_dir=empty_base / "cc_only",
                 codex_dir=empty_base / "no-cx",
+                dsh_dir=empty_base / "no-dsh",
             )
             cc_card_html, _ = build_card_html(claude_only_rep, privacy=False)
             self.assertIn('stroke="#d97757"', cc_card_html)
@@ -624,6 +762,7 @@ class TestFuzzDemoAndEdgeCases(unittest.TestCase):
                     antigravity_dir=empty_base / "no-ag",
                     claude_dir=empty_base / "no-cc",
                     codex_dir=empty_base / "no-cx",
+                    dsh_dir=empty_base / "no-dsh",
                     demo=demo,
                 ),
                 default_period="all",
@@ -827,6 +966,7 @@ class TestPricingCliWebAndCard(unittest.TestCase):
                 antigravity_dir=base / "ag",
                 claude_dir=base / "cc",
                 codex_dir=base / "cx",
+                dsh_dir=base / "no-dsh",
                 privacy=False,
             )
             self.assertEqual(report["totals"]["total_tokens"], 102000 + 63000 + 31000)
@@ -845,6 +985,8 @@ class TestPricingCliWebAndCard(unittest.TestCase):
                     str(base / "cc"),
                     "--codex-dir",
                     str(base / "cx"),
+                    "--dsh-dir",
+                    str(base / "no-dsh"),
                     "--privacy",
                     "--out",
                     str(json_out),

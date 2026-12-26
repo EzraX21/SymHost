@@ -3889,6 +3889,44 @@ function walkJsonlFiles(dir, maxDepth = 4, out = []) {
   return out;
 }
 
+function walkDshFiles(dir, maxDepth = 3, out = []) {
+  if (!dir || maxDepth < 0) return out;
+  let ents = [];
+  try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  for (const e of ents) {
+    const fp = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      walkDshFiles(fp, maxDepth - 1, out);
+    } else if (e.isFile() && /^session\.v\d+\.jsonl(?:\.zstd)?$/.test(e.name)) {
+      try {
+        const st = fs.statSync(fp);
+        out.push({ fp, mtimeMs: st.mtimeMs, size: st.size });
+      } catch {}
+    }
+  }
+  return out;
+}
+
+function zstdReadText(fp, maxBytes = 8 << 20) {
+  try {
+    const out = execFileSync('zstd', ['-dc', fp], {
+      maxBuffer: maxBytes,
+      timeout: 8000,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return out || '';
+  } catch (e) {
+    if (e && e.stdout) return String(e.stdout);
+  }
+  try {
+    if (zlib && typeof zlib.zstdDecompressSync === 'function') {
+      return zlib.zstdDecompressSync(fs.readFileSync(fp)).toString('utf8');
+    }
+  } catch {}
+  return '';
+}
+
 function scanLocalCliSessions(limit = 40) {
   const hostName = os.hostname().split('.')[0] || '本机';
   const now = Date.now();
@@ -3917,6 +3955,12 @@ function scanLocalCliSessions(limit = 40) {
     sessions.push({ ...item, sid: path.basename(item.fp, '.jsonl'), kind: 'codex', source: 'cli' });
   }
 
+  // 4) DeepSeek Harness (dsh) 会话（zstd 压缩 JSONL）
+  const dshRoot = path.join(process.env.DSH_HOME || path.join(HOME, '.dsh'), 'sessions');
+  for (const item of walkDshFiles(dshRoot, 3)) {
+    sessions.push({ ...item, sid: path.basename(path.dirname(item.fp)), kind: 'dsh', source: 'cli' });
+  }
+
   sessions.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const picked = sessions.slice(0, limit);
   const out = [];
@@ -3925,20 +3969,60 @@ function scanLocalCliSessions(limit = 40) {
   for (const it of picked) {
     let title = '';
     let cwd = PROJECTS_DIR;
-    let model = it.kind === 'claude' ? 'claude-sonnet' : (it.kind === 'codex' ? 'gpt-5-codex' : MODEL);
+    let model = it.kind === 'claude' ? 'claude-sonnet' : (it.kind === 'codex' ? 'gpt-5-codex' : (it.kind === 'dsh' ? 'deepseek-flash' : MODEL));
     let previewRole = 'assistant';
     let previewText = '';
     try {
-      const fd = fs.openSync(it.fp, 'r');
-      const headBuf = Buffer.alloc(Math.min(it.size, 32768));
-      const hn = fs.readSync(fd, headBuf, 0, headBuf.length, 0);
-      fs.closeSync(fd);
-      const lines = headBuf.subarray(0, hn).toString('utf8').split('\n');
-      for (const ln of lines.slice(0, 60)) {
+      let lines = [];
+      if (it.kind === 'dsh') {
+        lines = zstdReadText(it.fp, 512 * 1024).split('\n');
+      } else {
+        const fd = fs.openSync(it.fp, 'r');
+        const headBuf = Buffer.alloc(Math.min(it.size, 32768));
+        const hn = fs.readSync(fd, headBuf, 0, headBuf.length, 0);
+        fs.closeSync(fd);
+        lines = headBuf.subarray(0, hn).toString('utf8').split('\n');
+      }
+      for (const ln of lines.slice(0, 80)) {
         if (!ln || ln.charCodeAt(0) !== 123) continue;
         let rec;
         try { rec = JSON.parse(ln); } catch { continue; }
         if (!rec || typeof rec !== 'object') continue;
+        if (it.kind === 'dsh') {
+          const d = rec.data && typeof rec.data === 'object' ? rec.data : {};
+          if (rec.type === 'session') {
+            if (typeof rec.cwd === 'string' && rec.cwd) cwd = rec.cwd;
+            continue;
+          }
+          const dshTextOf = (blocks) => (Array.isArray(blocks) ? blocks : [])
+            .filter((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text)
+            .map((b) => b.text).join(' ').replace(/\s+/g, ' ').trim();
+          if (rec.type === 'session/title') {
+            const t = typeof d.title === 'string' ? d.title.trim() : '';
+            if (t && !title) title = t.slice(0, 48);
+            continue;
+          }
+          if (rec.type === 'user/message') {
+            if ((d.source?.kind) !== 'user') continue;
+            const txt = dshTextOf(d.content);
+            if (txt && !title) {
+              title = txt.slice(0, 48);
+              previewRole = 'user';
+              previewText = txt.slice(0, 120);
+            }
+            continue;
+          }
+          if (rec.type === 'assistant/message') {
+            const msg = d.message && typeof d.message === 'object' ? d.message : {};
+            if (!model && typeof msg.source?.model === 'string') model = msg.source.model;
+            if (!title) {
+              const txt = dshTextOf(msg.content);
+              if (txt) { title = txt.slice(0, 48); previewRole = 'assistant'; previewText = txt.slice(0, 120); }
+            }
+            continue;
+          }
+          continue;
+        }
         if (rec.cwd && typeof rec.cwd === 'string') cwd = rec.cwd;
         if (rec.payload?.cwd && typeof rec.payload.cwd === 'string') cwd = rec.payload.cwd;
         if (rec.model && typeof rec.model === 'string') model = rec.model;
@@ -3991,6 +4075,31 @@ function readLocalCliSessionDetail(sid, limit = 60) {
   const hit = scanned._raw.find((s) => s.sid === sid);
   if (!hit || !hit._fp) return { session: null, messages: [] };
   const msgs = [];
+  if (hit._kind === 'dsh') {
+    try {
+      const raw = zstdReadText(hit._fp, 48 << 20);
+      const dshTextOf = (blocks) => (Array.isArray(blocks) ? blocks : [])
+        .filter((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text)
+        .map((b) => b.text).join('\n').trim();
+      for (const ln of raw.split('\n')) {
+        if (!ln || ln.charCodeAt(0) !== 123) continue;
+        let rec;
+        try { rec = JSON.parse(ln); } catch { continue; }
+        if (!rec || typeof rec !== 'object') continue;
+        const t = Number.isFinite(rec.time) ? rec.time : hit.lastActivity;
+        if (rec.type === 'user/message') {
+          if ((rec.data?.source?.kind) !== 'user') continue;
+          const txt = dshTextOf(rec.data?.content);
+          if (txt) msgs.push({ id: `u_${msgs.length}`, t, role: 'user', text: redact(txt) });
+        } else if (rec.type === 'assistant/message') {
+          const txt = dshTextOf(rec.data?.message?.content);
+          if (txt) msgs.push({ id: `a_${msgs.length}`, t, role: 'assistant', text: redact(txt) });
+        }
+      }
+    } catch {}
+    const { _fp, _kind, ...pubSession } = hit;
+    return { session: pubSession, messages: msgs.slice(-Math.max(10, Number(limit) || 60)) };
+  }
   try {
     const raw = fs.readFileSync(hit._fp, 'utf8');
     for (const ln of raw.split('\n')) {

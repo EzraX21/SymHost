@@ -38,6 +38,7 @@ google-cookies.json
 /data/
 palimpsest/data/
 ai-town/data/
+ai-town/config/local.json
 !ai-town/ios/AITown/Data/
 !ai-town/ios/AITown/Data/**
 backups/
